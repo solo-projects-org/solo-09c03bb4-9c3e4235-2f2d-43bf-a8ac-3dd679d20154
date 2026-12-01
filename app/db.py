@@ -45,9 +45,11 @@ CREATE TABLE IF NOT EXISTS import_record (
 );
 CREATE INDEX IF NOT EXISTS idx_import_lot ON import_record(lot_no, version);
 
--- Per-import local id -> defect name.  `code` is NULL until the import commits;
--- global codes are attached only in the commit transaction.  Consequently a
--- failed import never contributes a name to the code table.
+-- Per-import local id -> defect name.  `code` starts NULL; codes that already
+-- exist in the global table are pre-bound in short transactions after staging,
+-- and the remaining brand-new codes are attached in the single commit
+-- transaction.  A failed import never inserts a row into defect_code, so it
+-- cannot contribute a name to the global table.
 CREATE TABLE IF NOT EXISTS import_name (
     import_id INTEGER NOT NULL,
     local_id  INTEGER NOT NULL,

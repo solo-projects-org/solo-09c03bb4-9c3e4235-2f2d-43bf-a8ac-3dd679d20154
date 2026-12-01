@@ -1,13 +1,14 @@
-"""Import orchestration: staging, commit and failure handling."""
+"""Import orchestration: staging, pre-binding, commit and failure handling."""
 from __future__ import annotations
 
 import sqlite3
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
 from .arrow_ingest import ImportProblem, StageCounts, stage_stream
 from .config import Settings
-from .db import connect, utcnow, write_txn
+from .db import connect, read_txn, utcnow, write_txn
 
 
 class LotConflict(Exception):
@@ -45,9 +46,11 @@ class ImportResult:
 def _fail_import(conn: sqlite3.Connection, import_id: int, error: str) -> None:
     """Mark a staging import failed and drop its private rows.
 
-    Codes are never attached before commit, so a failed import cannot leak a
-    name into the global code table.  The status check keeps this a no-op for
-    imports that already committed.
+    New codes are only ever inserted inside the commit transaction, so a
+    failed import cannot leak a name into the global code table.  Any codes
+    pre-bound to its rows point at codes other lots already own; deleting the
+    private rows simply drops those references.  The status check keeps this a
+    no-op for imports that already committed.
     """
     with write_txn(conn):
         row = conn.execute(
@@ -100,6 +103,90 @@ def begin_staging(conn: sqlite3.Connection, lot_no: str) -> tuple[int, int, int 
     return import_id, version, expected
 
 
+def _existing_codes(
+    conn: sqlite3.Connection, names: list[str], *, page: int = 500
+) -> dict[str, int]:
+    """Map names to the codes already issued for them, if any.
+
+    Lookups are paged so a single SQL statement never carries more than
+    ``page`` host parameters, regardless of how many distinct names one
+    import contains.
+    """
+    found: dict[str, int] = {}
+    for start in range(0, len(names), page):
+        batch = names[start:start + page]
+        placeholders = ",".join("?" for _ in batch)
+        found.update(
+            {
+                row["name"]: int(row["code"])
+                for row in conn.execute(
+                    f"SELECT name, code FROM defect_code"
+                    f" WHERE name IN ({placeholders})",
+                    batch,
+                ).fetchall()
+            }
+        )
+    return found
+
+
+def prebind_codes(
+    conn: sqlite3.Connection,
+    *,
+    import_id: int,
+    lookup_rows: int = 500,
+    chunk_rows: int = 2_000,
+    throttle_ms: float = 0.0,
+) -> int:
+    """Bind the import's names to codes that already exist in the code table.
+
+    This runs *before* the final commit and deliberately never issues new
+    codes: only names another lot has already published (or a previous
+    pre-binding pass of this import) get a code attached.  The lookups use
+    plain read transactions, and the ``UPDATE``s are batched into short write
+    transactions, so the SQLite writer lock is released between batches and
+    other lots keep publishing while a big lot reuses its old codes.
+
+    Names still unbound afterwards are left for :func:`commit_import`, which
+    mints the genuinely new codes under one final write transaction.  Already
+    bound rows are skipped there too, so a name is never scanned twice.
+
+    Keyset pagination on ``local_id`` walks each import's name list once; new
+    names cannot appear at this point, so no row can be skipped.
+    """
+    bound_total = 0
+    last_local = 0
+    while True:
+        with read_txn(conn):
+            pending = conn.execute(
+                "SELECT local_id, name FROM import_name"
+                " WHERE import_id = ? AND code IS NULL AND local_id > ?"
+                " ORDER BY local_id LIMIT ?",
+                (import_id, last_local, int(lookup_rows)),
+            ).fetchall()
+        if not pending:
+            return bound_total
+        last_local = int(pending[-1]["local_id"])
+
+        with read_txn(conn):
+            existing = _existing_codes(
+                conn, [row["name"] for row in pending], page=int(lookup_rows)
+            )
+        bindable = [(existing[row["name"]], import_id, row["local_id"])
+                    for row in pending if row["name"] in existing]
+        if bindable:
+            for start in range(0, len(bindable), int(chunk_rows)):
+                batch = bindable[start:start + int(chunk_rows)]
+                with write_txn(conn):
+                    conn.executemany(
+                        "UPDATE import_name SET code = ?"
+                        " WHERE import_id = ? AND local_id = ? AND code IS NULL",
+                        batch,
+                    )
+                bound_total += len(batch)
+                if throttle_ms > 0:
+                    time.sleep(throttle_ms / 1000.0)
+
+
 def commit_import(
     conn: sqlite3.Connection,
     *,
@@ -109,11 +196,19 @@ def commit_import(
     expected_import_id: int | None,
     counts: StageCounts,
 ) -> ImportResult:
-    """Atomically attach codes, swap the lot's visible detail and finish.
+    """Atomically issue remaining codes, swap the lot's visible detail, finish.
 
     Everything happens under one BEGIN IMMEDIATE transaction, so a reader sees
     either the previous import entirely or the new one entirely — never new
     detail with missing codes.
+
+    Pre-binding has already attached every code that existed beforehand; here
+    only names still ``code IS NULL`` are touched, in the order in which they
+    first appeared in the stream (their ``local_id`` order).  If another lot
+    issued a code for such a name while we were pre-binding, the transaction
+    sees it and reuses that code — ``first_import_id`` stays the issuing lot's
+    and the reuse does not count towards this import's ``new_code_count``.
+    Genuinely new codes are appended contiguously at the end of the table.
     """
     try:
         with write_txn(conn):
@@ -136,34 +231,46 @@ def commit_import(
                     f"{actual_current} while this import was staging"
                 )
 
-            new_codes = 0
-            names = conn.execute(
-                "SELECT local_id, name FROM import_name WHERE import_id = ?"
-                " ORDER BY local_id",
+            # Only the names pre-binding could not resolve; bound rows are
+            # never revisited.  local_id order == first-appearance order.
+            unresolved = conn.execute(
+                "SELECT local_id, name FROM import_name"
+                " WHERE import_id = ? AND code IS NULL ORDER BY local_id",
                 (import_id,),
             ).fetchall()
-            for name_row in names:
-                existing = conn.execute(
-                    "SELECT code FROM defect_code WHERE name = ?",
-                    (name_row["name"],),
-                ).fetchone()
-                if existing is None:
-                    next_code = conn.execute(
+            if unresolved:
+                existing = _existing_codes(
+                    conn, [row["name"] for row in unresolved]
+                )
+                # Read once: new codes are appended contiguously from the
+                # current table tail regardless of who else extended it.
+                next_code = int(
+                    conn.execute(
                         "SELECT COALESCE(MAX(code), 0) + 1 AS c FROM defect_code"
                     ).fetchone()["c"]
-                    conn.execute(
-                        "INSERT INTO defect_code(code, name, first_import_id, created_at)"
-                        " VALUES (?, ?, ?, ?)",
-                        (next_code, name_row["name"], import_id, utcnow()),
-                    )
-                    code = int(next_code)
-                    new_codes += 1
-                else:
-                    code = int(existing["code"])
-                conn.execute(
-                    "UPDATE import_name SET code = ? WHERE import_id = ? AND local_id = ?",
-                    (code, import_id, name_row["local_id"]),
                 )
+                new_codes = 0
+                for name_row in unresolved:
+                    if name_row["name"] in existing:
+                        # Another lot issued this code while we pre-bound:
+                        # reuse it; first_import_id stays with that lot.
+                        code = existing[name_row["name"]]
+                    else:
+                        code = next_code
+                        next_code += 1
+                        new_codes += 1
+                        conn.execute(
+                            "INSERT INTO defect_code(code, name, first_import_id, created_at)"
+                            " VALUES (?, ?, ?, ?)",
+                            (code, name_row["name"], import_id, utcnow()),
+                        )
+                    conn.execute(
+                        "UPDATE import_name SET code = ?"
+                        " WHERE import_id = ? AND local_id = ?",
+                        (code, import_id, name_row["local_id"]),
+                    )
+            else:
+                new_codes = 0
 
             if expected_import_id is not None:
                 conn.execute(
@@ -253,6 +360,21 @@ def submit_import(
             # Storage faults propagate unchanged so the API can answer 503
             # rather than blaming the uploaded payload.
             _fail_import(conn, import_id, f"staging failed: {exc}")
+            raise
+        try:
+            # Resolve old codes outside the final write lock: short read/write
+            # transactions let other lots publish meanwhile.  No codes are
+            # issued here, so aborting later still leaves the code table and
+            # the lot's previously published detail untouched.
+            prebind_codes(
+                conn,
+                import_id=import_id,
+                lookup_rows=settings.prebind_lookup_rows,
+                chunk_rows=settings.prebind_chunk_rows,
+                throttle_ms=settings.prebind_throttle_ms,
+            )
+        except Exception as exc:
+            _fail_import(conn, import_id, f"pre-binding failed: {exc}")
             raise
         return commit_import(
             conn,

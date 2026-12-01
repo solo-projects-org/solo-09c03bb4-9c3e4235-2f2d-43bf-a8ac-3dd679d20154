@@ -55,6 +55,12 @@ def server(tmp_path):
             # long enough for the test to race against it.
             "CASTING_STAGE_CHUNK_ROWS": "500",
             "CASTING_STAGE_THROTTLE_MS": "25",
+            # Same idea for the pre-binding phase: tiny write batches with a
+            # pause keep the old-code lookup off the final write lock long
+            # enough for other lots to publish in the middle of it.
+            "CASTING_PREBIND_LOOKUP_ROWS": "100",
+            "CASTING_PREBIND_CHUNK_ROWS": "25",
+            "CASTING_PREBIND_THROTTLE_MS": "40",
             "PYTHONPATH": str(ROOT),
         }
     )
@@ -98,6 +104,10 @@ def _post(base: str, lot: str, stream: bytes, **params):
 
 def _codes(base: str, lot: str) -> dict[str, int]:
     return {r["name"]: r["code"] for r in httpx.get(f"{base}/lots/{lot}/codes").json()["codes"]}
+
+
+def _global_codes(base: str) -> dict[str, dict]:
+    return {r["name"]: r for r in httpx.get(f"{base}/codes", params={"limit": 50_000}).json()["codes"]}
 
 
 def _detail(base: str, lot: str) -> list[tuple]:
@@ -343,3 +353,190 @@ def test_two_concurrent_replacements_of_same_lot_one_wins(server):
     current = httpx.get(f"{base}/lots/LOT-Y").json()
     assert current["row_count"] == 8_000
     assert current["status"] == "committed"
+
+
+def _many_names(prefix: str, count: int) -> list[str]:
+    return [f"{prefix}-{i:04d}" for i in range(count)]
+
+
+def test_other_lots_publish_while_old_codes_are_prebound(server):
+    """Pre-binding a big re-report must not hold the SQLite write lock:
+    other lots keep publishing while old defect names are looked up."""
+    import sqlite3
+    import threading
+
+    base, db_path = server
+    old_names = _many_names("旧缺陷", 400)
+    new_names = _many_names("新缺陷", 40)
+    all_names = old_names + new_names
+
+    # publish every "old" name first so the big re-report can only reuse codes
+    seed = make_stream(
+        [
+            make_batch(
+                [f"SEED-{i}" for i in range(len(old_names))],
+                [None] * len(old_names),
+                dictionary=old_names,
+                indices=list(range(len(old_names))),
+            )
+        ]
+    )
+    assert _post(base, "LOT-SEED", seed).status_code == 200
+
+    big = _big_stream(12_000, all_names)
+    result_box: dict[str, object] = {}
+
+    def do_big() -> None:
+        result_box["resp"] = _post(base, "LOT-BIG", big)
+
+    big_thread = threading.Thread(target=do_big)
+    big_thread.start()
+
+    # Watch the staging import's bound-name count directly: pre-binding is the
+    # phase where import_name.code flips from NULL to an existing code.
+    deadline = time.time() + 60
+    big_import_id = None
+    prebind_seen = False
+    reader = sqlite3.connect(str(db_path))
+    try:
+        while time.time() < deadline:
+            row = reader.execute(
+                "SELECT import_id FROM import_record WHERE lot_no = 'LOT-BIG'"
+                " ORDER BY import_id DESC LIMIT 1"
+            ).fetchone()
+            if row is None:
+                time.sleep(0.01)
+                continue
+            big_import_id = row[0]
+            bound = reader.execute(
+                "SELECT COUNT(*) FROM import_name"
+                " WHERE import_id = ? AND code IS NOT NULL",
+                (big_import_id,),
+            ).fetchone()[0]
+            if 0 < bound < len(old_names):
+                prebind_seen = True
+                break
+            time.sleep(0.01)
+        assert prebind_seen, "never observed the pre-binding phase in progress"
+
+        # publish other lots *while* pre-binding is still running
+        latencies: list[float] = []
+        statuses: list[int] = []
+        for i in range(3):
+            lot = f"LOT-PB{i}"
+            small = make_stream(
+                [
+                    make_batch(
+                        [f"{lot}-1", f"{lot}-2"],
+                        [None, None],
+                        dictionary=["气孔", "偏析"],
+                        indices=[0, 1],
+                    )
+                ]
+            )
+            started = time.perf_counter()
+            resp = _post(base, lot, small)
+            latencies.append(time.perf_counter() - started)
+            statuses.append(resp.status_code)
+    finally:
+        reader.close()
+
+    big_thread.join(timeout=180)
+    assert not big_thread.is_alive()
+
+    assert statuses == [200, 200, 200]
+    assert max(latencies) < 5.0, "other lots were starved during pre-binding"
+
+    big_resp = result_box["resp"]
+    assert big_resp.status_code == 200, big_resp.text
+    body = big_resp.json()
+    # all 400 old names reused; only the 40 brand-new names are issued here
+    assert body["new_code_count"] == len(new_names)
+
+    global_codes = _global_codes(base)
+    assert len(global_codes) == len(all_names) + 2  # + 气孔/偏析 from small lots
+    for name in old_names:
+        assert global_codes[name]["first_import_id"] != big_import_id
+    for name in new_names:
+        assert global_codes[name]["first_import_id"] == big_import_id
+    # the big lot's own code table resolves every name to the global code
+    assert _codes(base, "LOT-BIG") == {
+        name: global_codes[name]["code"] for name in all_names
+    }
+
+
+def test_two_lots_in_parallel_share_new_names_without_duplicate_codes(server):
+    """Two lots introducing the same brand-new names at once: one code per
+    name, the loser reuses the winner's code, first_import_id/new_code_count
+    stay truthful on both sides."""
+    import threading
+
+    base, _ = server
+    old_names = ["气孔", "砂眼"]
+    shared_new = ["并发缺陷A", "并发缺陷B", "并发缺陷C", "并发缺陷D"]
+    seed = make_stream(
+        [
+            make_batch(
+                ["S-1", "S-2"],
+                [None, None],
+                dictionary=old_names,
+                indices=[0, 1],
+            )
+        ]
+    )
+    assert _post(base, "LOT-SEED", seed).status_code == 200
+
+    names = old_names + shared_new
+    # different start_row so each stream's per-segment dictionaries rotate
+    # differently even though the name universe is identical
+    streams = {
+        "LOT-K1": _big_stream(3_000, names, start_row=0),
+        "LOT-K2": _big_stream(3_000, names, start_row=999),
+    }
+    responses: dict[str, httpx.Response] = {}
+
+    def submit(lot: str, stream: bytes) -> None:
+        responses[lot] = _post(base, lot, stream)
+
+    threads = [
+        threading.Thread(target=submit, args=(lot, stream))
+        for lot, stream in streams.items()
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=180)
+
+    assert all(resp.status_code == 200 for resp in responses.values()), responses
+    bodies = {lot: resp.json() for lot, resp in responses.items()}
+    global_codes = _global_codes(base)
+
+    # exactly one global code per name, no duplicates, contiguous from 1
+    assert set(global_codes) == set(names)
+    assert sorted(row["code"] for row in global_codes.values()) == list(
+        range(1, len(names) + 1)
+    )
+
+    # every shared new name is owned by exactly one of the two imports, and
+    # the two new_code_count values add up to the number of shared new names
+    owners = {
+        name: global_codes[name]["first_import_id"] for name in shared_new
+    }
+    import_ids = {body["import_id"] for body in bodies.values()}
+    assert set(owners.values()) <= import_ids
+    assert (
+        bodies["LOT-K1"]["new_code_count"] + bodies["LOT-K2"]["new_code_count"]
+        == len(shared_new)
+    )
+    for lot, body in bodies.items():
+        owned_here = sum(1 for name in shared_new if owners[name] == body["import_id"])
+        assert body["new_code_count"] == owned_here
+
+    # both lots resolve the shared names to the same codes
+    lot_codes = {lot: _codes(base, lot) for lot in streams}
+    for name in names:
+        assert lot_codes["LOT-K1"][name] == global_codes[name]["code"]
+        assert lot_codes["LOT-K2"][name] == global_codes[name]["code"]
+    assert len(_detail(base, "LOT-K1")) == 3_000
+    assert len(_detail(base, "LOT-K2")) == 3_000
+

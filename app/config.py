@@ -28,6 +28,15 @@ class Settings:
     # Optional artificial pause between staged chunks; used by the concurrency
     # tests to hold an import in staging without slowing normal operation.
     stage_throttle_ms: float = 0.0
+    # Names resolved per pre-binding page (read transaction) and per pre-binding
+    # write transaction.  Pre-binding only attaches codes that already exist in
+    # the global table, so its short write transactions never block other lots
+    # for long; names still missing a code are left for the final commit.
+    prebind_lookup_rows: int = 500
+    prebind_chunk_rows: int = 2_000
+    # Optional artificial pause between pre-binding write transactions; used by
+    # the concurrency tests to widen the window in which other lots publish.
+    prebind_throttle_ms: float = 0.0
     # SQLite busy timeout for every connection.
     busy_timeout_ms: int = 30_000
     # Mark leftover `staging` imports from a previous process as failed.
@@ -42,6 +51,9 @@ def load_settings() -> Settings:
         max_stream_bytes=_env_int("CASTING_MAX_STREAM_BYTES", 512 * 1024 * 1024),
         stage_chunk_rows=_env_int("CASTING_STAGE_CHUNK_ROWS", 2_000),
         stage_throttle_ms=_env_float("CASTING_STAGE_THROTTLE_MS", 0.0),
+        prebind_lookup_rows=_env_int("CASTING_PREBIND_LOOKUP_ROWS", 500),
+        prebind_chunk_rows=_env_int("CASTING_PREBIND_CHUNK_ROWS", 2_000),
+        prebind_throttle_ms=_env_float("CASTING_PREBIND_THROTTLE_MS", 0.0),
         busy_timeout_ms=_env_int("CASTING_BUSY_TIMEOUT_MS", 30_000),
         recover_stale_staging=os.environ.get("CASTING_RECOVER_STALE_STAGING", "1")
         not in ("0", "false", "False"),

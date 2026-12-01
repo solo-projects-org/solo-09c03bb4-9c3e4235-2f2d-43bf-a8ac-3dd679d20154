@@ -9,6 +9,10 @@ services:
       CASTING_DB_PATH: /data/casting.db
       CASTING_TMP_DIR: /tmp/casting-imports
       CASTING_STAGE_CHUNK_ROWS: "2000"
+      # Pre-binding (old-code lookup before the final write lock): page size
+      # for read lookups, rows per short write transaction, and optional pause.
+      CASTING_PREBIND_LOOKUP_ROWS: "500"
+      CASTING_PREBIND_CHUNK_ROWS: "2000"
       CASTING_BUSY_TIMEOUT_MS: "30000"
       CASTING_RECOVER_STALE_STAGING: "1"
       CASTING_MAX_STREAM_BYTES: "536870912"

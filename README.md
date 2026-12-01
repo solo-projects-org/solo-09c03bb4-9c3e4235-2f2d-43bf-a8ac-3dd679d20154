@@ -22,28 +22,41 @@ Arrow IPC 流的每个 record batch 自带字典（或相对上一段的增量�
 
 ### 码表只增不改
 
-`defect_code(code, name)` 以 `name` 唯一；写入用「查不到就取 `MAX(code)+1`」，
-并用触发器禁止 UPDATE/DELETE。因此：
+`defect_code(code, name)` 以 `name` 唯一；最终提交时对仍未绑定的名字按首次
+出现顺序处理，一次性取当前 `MAX(code)+1` 后连续追加，并用触发器禁止
+UPDATE/DELETE。因此：
 
 - 同一缺陷名在任何批次、任何产线、任何时间都得到同一个码；
 - 已经发出去的码永远不会被改成别的名字；
+- 别批先发出的同名码被直接复用，`first_import_id` 永远指向首发批；
+- 新码按本报首次出现顺序连续追加，不会因复用而产生空洞；
 - 空缺陷名不参与编码，明细里保持 `NULL`。
 
-### 换报原子生效
+### 换报原子生效：staging → 发布前预绑定 → commit
 
-一次入仓分两段：
+一次入仓分三段，查码绑定尽量移出最后的写锁窗口：
 
 1. **staging**：明细和「本批用到的名字」写入 `detail` / `import_name`，
    两者都带 `import_id`，此时 `lot.current_import_id` 还指向旧版本，
    读者完全看不到新数据。写库按 `CASTING_STAGE_CHUNK_ROWS` 分块，每块一个
-   短事务，块与块之间释放 SQLite 写锁，所以大批归码期间其他批次照常发布。
-2. **commit**：一个 `BEGIN IMMEDIATE` 事务里完成「补全/新增码 → 旧版本置
-   `superseded` → 新版本置 `committed` → 切换 `lot.current_import_id`」。
-   读者要么看到旧明细，要么看到新明细加配套码表，不会看到半成品。
+   短事务，块与块之间释放 SQLite 写锁，所以大批入库期间其他批次照常发布。
+2. **预绑定（pre-binding）**：流准备结束后、最终提交前，把本批名字中
+   **码表已有的旧缺陷名**先查码并回填到 `import_name.code`。查询走只读事务，
+   回填按 `CASTING_PREBIND_CHUNK_ROWS` 切成短写事务，逐页推进
+   （`CASTING_PREBIND_LOOKUP_ROWS`），页间释放写锁——大批集中换报逐名查码
+   不再堵着其他批次的写锁。这一阶段**绝不发新码**，因此随后即使换报失败，
+   码表也不会被污染。
+3. **commit**：一个 `BEGIN IMMEDIATE` 事务里只处理预绑定结束时**仍未绑定**
+   的名字（已绑定项不再扫描）：若别批在预绑定期间已为同名缺陷发码，则直接
+   复用该码（`first_import_id` 保留首发批，且不计入本批 `new_code_count`）；
+   确实仍需新发的码，按缺陷名在本报首次出现的顺序（即 `local_id` 顺序）从
+   码表现有末尾连续追加。随后旧版本置 `superseded`、新版本置 `committed`、
+   切换 `lot.current_import_id`。读者要么看到旧明细，要么看到新明细加配套
+   码表，不会看到半成品。新明细与新码在同一事务生效。
 
 失败路径（流损坏、缺列、换报并发冲突、写库异常）统一把该 `import_id` 置为
-`failed`，删除其 staging 数据。因为码只在 commit 事务里分配，**失败批次用到的
-缺陷名不会进入码表**，旧明细继续对外服务。
+`failed`，删除其 staging/预绑定数据。因为新码只在 commit 事务里插入，**失败
+批次用到的缺陷名不会进入码表、本次换报不发码**，旧明细继续对外服务。
 
 ### 并发
 
@@ -51,7 +64,10 @@ Arrow IPC 流的每个 record batch 自带字典（或相对上一段的增量�
   版本号因此保持单调可信；
 - 可选 `expected_import_id` 做乐观并发校验，发布方发现批次已被别人换过时
   返回 `409` 并保留对方的结果；
-- 每块 staging 用 `BEGIN IMMEDIATE` 短事务串行化写入；WAL 模式下读不被写阻塞。
+- staging 与预绑定都用短事务推进，`BEGIN IMMEDIATE` 写事务之间释放写锁；
+  WAL 模式下读不被写阻塞，其他批次在大批换报的查码绑定期间仍可发布；
+- 两批并行引入同名新缺陷时，最终写事务串行化：先提交者发码，后提交者复用，
+  全局每个名字只有一个码，两批 `new_code_count` 之和恰为新名数量。
 
 ## 运行
 
@@ -139,6 +155,25 @@ curl -s -X POST 'http://localhost:8000/lots/LOT-2024-001/imports?expected_import
   --data-binary @demo_v2.arrow
 ```
 
+## API 演示（旧码复用 + 并行同名归码）
+
+`scripts/demo_api.py` 直接对运行中的服务打 HTTP 请求，覆盖两个关键场景：
+
+```bash
+docker compose up --build -d
+pip install -r requirements-dev.txt   # 仅演示脚本需要 pyarrow/httpx
+python scripts/demo_api.py
+```
+
+- 场景 1：先发 200 个旧码，再让 1 万行的大批次换报（含 200 旧名 + 20 全新
+  名）；大批预绑定进行中同时发布另外 3 个批次，打印各自耗时证明没有被写锁
+  卡住，并核对大批 `new_code_count=20`、旧码全部复用、新码连续追加到码表尾部。
+- 场景 2：两个批次并行提交含相同全新缺陷名的流；核对同名只发一个码、输家
+  复用赢家的码、`first_import_id` 指向首发批、两批 `new_code_count` 之和等于
+  新名数量。
+
+可用 `CASTING_BASE_URL` 指向其他地址（默认 `http://localhost:8000`）。
+
 ## 接口一览
 
 | 方法 | 路径 | 说明 |
@@ -178,11 +213,16 @@ python -m pytest tests -q
   失败回滚、已发码不可改、IPC file 格式拒绝、零段流不覆盖旧数据、按码过滤、
   单快照取数等 19 项。
 - `tests/test_summary.py`：按缺陷类别 × 产线汇总，含空缺陷名单列统计，2 项。
+- `tests/test_prebind.py`：预绑定只回填已存在码且不发新码、最终提交只处理
+  未绑定名并按首次出现顺序连续追加、预绑定后失败保留旧明细不发码、别批并发
+  发码后本批复用（`first_import_id`/`new_code_count` 正确）、端到端旧码复用，
+  5 项。
 - `tests/test_concurrency.py`：拉起真实 uvicorn，自测大批归码期间其他批次照常
   发布、换报期间旧明细仍可读、换报中途失败不影响旧数据、同批次并发换报只有
-  一个生效、多批并发引入同名新缺陷只发一个码，5 项。
+  一个生效、多批并发引入同名新缺陷只发一个码，以及预绑定期间其他批次不被
+  写锁阻塞、两批并行引入同名缺陷的归码归属，7 项。
 
-合计 26 项，最近一次运行全部通过（约 12 秒）。
+合计 33 项，最近一次运行全部通过。
 
 ## 已知限制
 
