@@ -1,0 +1,30 @@
+services:
+  warehouse:
+    build: .
+    image: casting-warehouse:latest
+    container_name: casting-warehouse
+    ports:
+      - "8000:8000"
+    environment:
+      CASTING_DB_PATH: /data/casting.db
+      CASTING_TMP_DIR: /tmp/casting-imports
+      CASTING_STAGE_CHUNK_ROWS: "2000"
+      CASTING_BUSY_TIMEOUT_MS: "30000"
+      CASTING_RECOVER_STALE_STAGING: "1"
+      CASTING_MAX_STREAM_BYTES: "536870912"
+    volumes:
+      - casting-data:/data
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3).status == 200 else 1)"
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    restart: unless-stopped
+
+volumes:
+  casting-data:
